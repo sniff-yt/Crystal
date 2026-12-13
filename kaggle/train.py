@@ -538,8 +538,12 @@ def main():
         return
 
     hf_token, hf_repo = secret("HF_TOKEN"), secret("HF_REPO")
-    if not hf_token or not hf_repo:
-        sys.exit("HF_TOKEN and HF_REPO secrets are required (Kaggle: Add-ons -> Secrets, attach to this notebook).")
+    use_hf = bool(hf_token and hf_repo)
+    OUT = "/kaggle/working/dark" if os.path.isdir("/kaggle/working") else os.path.join(WORK, "out")
+    if not use_hf:
+        if MODE == "grow":
+            sys.exit("grow mode needs HF_TOKEN and HF_REPO secrets")
+        log("No HF_TOKEN/HF_REPO: LoRA + GGUF will be saved to Kaggle output at", OUT)
     os.environ["CUDA_VISIBLE_DEVICES"] = "0"   # Unsloth trains on one GPU; T4 x2 -> use the first
     t_start = time.time()
 
@@ -632,11 +636,16 @@ def main():
     lora_dir, merged_dir = os.path.join(WORK, "lora"), os.path.join(WORK, "merged")
     model.save_pretrained(lora_dir)
     tok.save_pretrained(lora_dir)
-    from huggingface_hub import HfApi
-    api = HfApi(token=hf_token)
-    api.create_repo(hf_repo, repo_type="model", exist_ok=True, private=False)
-    api.upload_folder(repo_id=hf_repo, folder_path=lora_dir, path_in_repo="lora", commit_message="LoRA adapter")
-    log("uploaded LoRA adapter (safety copy)")
+    if use_hf:
+        from huggingface_hub import HfApi
+        api = HfApi(token=hf_token)
+        api.create_repo(hf_repo, repo_type="model", exist_ok=True, private=False)
+        api.upload_folder(repo_id=hf_repo, folder_path=lora_dir, path_in_repo="lora", commit_message="LoRA adapter")
+        log("uploaded LoRA adapter (safety copy)")
+    else:
+        os.makedirs(OUT, exist_ok=True)
+        shutil.copytree(lora_dir, os.path.join(OUT, "lora"), dirs_exist_ok=True)
+        log("saved LoRA adapter to", OUT)
 
     model.save_pretrained_merged(merged_dir, tok, save_method="merged_16bit")
     with open(os.path.join(merged_dir, "chat_template.jinja"), "w") as f:
@@ -658,11 +667,17 @@ def main():
     sh(f"LD_LIBRARY_PATH={bindir} {bindir}/llama-quantize {f16} {q} {GGUF_QUANT}")
     os.remove(f16)
 
-    api.upload_folder(repo_id=hf_repo, folder_path=merged_dir, commit_message="merged 16-bit weights")
-    api.upload_file(repo_id=hf_repo, path_or_fileobj=q, path_in_repo=os.path.basename(q), commit_message="GGUF")
-    api.upload_file(repo_id=hf_repo, path_or_fileobj=os.path.join(WORK, "mix_stats.json"),
-                    path_in_repo="mix_stats.json", commit_message="data mix stats")
-    log("ALL DONE in %.2fh -> https://huggingface.co/%s" % ((time.time() - t_start) / 3600, hf_repo))
+    if use_hf:
+        api.upload_folder(repo_id=hf_repo, folder_path=merged_dir, commit_message="merged 16-bit weights")
+        api.upload_file(repo_id=hf_repo, path_or_fileobj=q, path_in_repo=os.path.basename(q), commit_message="GGUF")
+        api.upload_file(repo_id=hf_repo, path_or_fileobj=os.path.join(WORK, "mix_stats.json"),
+                        path_in_repo="mix_stats.json", commit_message="data mix stats")
+        log("ALL DONE in %.2fh -> https://huggingface.co/%s" % ((time.time() - t_start) / 3600, hf_repo))
+    else:
+        shutil.copy(q, os.path.join(OUT, os.path.basename(q)))
+        shutil.copy(os.path.join(WORK, "mix_stats.json"), os.path.join(OUT, "mix_stats.json"))
+        shutil.copy(os.path.join(merged_dir, "chat_template.jinja"), os.path.join(OUT, "chat_template.jinja"))
+        log("ALL DONE in %.2fh -> Kaggle output %s" % ((time.time() - t_start) / 3600, OUT))
 
 if __name__ == "__main__":
     main()
