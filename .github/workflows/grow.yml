@@ -1,0 +1,64 @@
+name: Grow (retrain from feedback)
+
+# Weekly + manual. Collects thumbs-up chats from the private feedback dataset, mixes them with a
+# replay slice of the original training mix, continues the LoRA on Kaggle, then restarts the Space
+# so it pulls the new GGUF.
+# Needs: KAGGLE_USERNAME, KAGGLE_KEY, HF_TOKEN secrets; FEEDBACK_REPO variable (e.g. sniff-yt/dark-feedback).
+on:
+  schedule:
+    - cron: "30 20 * * 6"   # Saturdays 20:30 UTC = Sundays 02:00 IST
+  workflow_dispatch:
+    inputs:
+      min_samples:
+        description: "Skip the run when fewer good-rated chats than this"
+        default: "20"
+      replay_scale:
+        description: "Share of the original training mix replayed (avoids forgetting)"
+        default: "0.12"
+
+concurrency: kaggle-train
+
+jobs:
+  grow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    outputs:
+      trained: ${{ steps.wait.outputs.trained }}
+    env:
+      KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+      KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      FEEDBACK_REPO: ${{ vars.FEEDBACK_REPO }}
+      MIN_SAMPLES: ${{ inputs.min_samples || '20' }}
+      REPLAY_SCALE: ${{ inputs.replay_scale || '0.12' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q kaggle "huggingface_hub>=0.24"
+      - name: Collect good-rated chats
+        id: fb
+        run: |
+          if [ -z "$FEEDBACK_REPO" ] || [ -z "$HF_TOKEN" ]; then echo "count=0" >> "$GITHUB_OUTPUT"; echo "FEEDBACK_REPO/HF_TOKEN not set"; exit 0; fi
+          python scripts/collect_feedback.py --repo "$FEEDBACK_REPO" --out build/feedback.jsonl
+      - name: Train
+        id: wait
+        if: ${{ fromJSON(steps.fb.outputs.count || '0') >= fromJSON(env.MIN_SAMPLES) }}
+        run: |
+          python kaggle/build_kernel.py --out build/kernel --username "$KAGGLE_USERNAME" --mode grow \
+            --feedback build/feedback.jsonl --replay-scale "$REPLAY_SCALE"
+          kaggle kernels push -p build/kernel
+          bash scripts/kaggle_wait.sh "$KAGGLE_USERNAME/dark-model-train" 340
+          echo "trained=1" >> "$GITHUB_OUTPUT"
+      - name: Not enough feedback yet
+        if: ${{ fromJSON(steps.fb.outputs.count || '0') < fromJSON(env.MIN_SAMPLES) }}
+        run: echo "Only ${{ steps.fb.outputs.count || 0 }} good-rated chats (need $MIN_SAMPLES). Nothing to do this week."
+
+  redeploy:
+    needs: grow
+    if: needs.grow.outputs.trained == '1'
+    uses: ./.github/workflows/deploy-space.yml
+    with:
+      restart_only: true
+    secrets: inherit

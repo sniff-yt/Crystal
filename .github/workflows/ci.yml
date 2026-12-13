@@ -1,0 +1,25 @@
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q pyyaml jinja2
+      - name: Syntax checks
+        run: |
+          python -m py_compile kaggle/train.py kaggle/build_kernel.py serve/proxy.py scripts/*.py tests/*.py
+          bash -n serve/start.sh serve/install_linux.sh scripts/kaggle_wait.sh
+          python -c "import yaml,glob; [yaml.safe_load(open(f)) for f in glob.glob('.github/workflows/*.yml')]"
+          python -c "import json; json.load(open('kaggle/kernel-metadata.json'))"
+      - name: Kernel bundle builds
+        run: python kaggle/build_kernel.py --out /tmp/kb && python -m py_compile /tmp/kb/train.py
+      - name: Proxy tests (fake llama-server)
+        run: python -m unittest tests/test_proxy.py -v
+      - name: Chat template tests
+        run: python -m unittest tests/test_template.py -v

@@ -1,0 +1,65 @@
+name: Deploy to Hugging Face Space
+
+# Creates/updates a Docker Space that serves the GGUF from MODEL_REPO.
+# Repo secrets:   HF_TOKEN (write token), DARK_API_KEY (the key apps will use)
+#                 optional HF_TOKEN_SPACE (read token, for a private model repo / chat logging)
+# Repo variables: HF_SPACE (e.g. sniff-yt/dark-api), MODEL_REPO (= your HF_REPO, e.g. sniff-yt/dark-model)
+#                 optional VERIFY_DEFAULT, MEMORY, LOG_CONVERSATIONS, FEEDBACK_REPO, CTX_SIZE
+on:
+  workflow_dispatch:
+    inputs:
+      restart_only:
+        description: "Only restart the Space (pulls the newest GGUF)"
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      restart_only:
+        type: boolean
+        default: true
+    secrets:
+      HF_TOKEN:
+        required: true
+      DARK_API_KEY:
+        required: false
+      HF_TOKEN_SPACE:
+        required: false
+  push:
+    branches: [main]
+    paths: ["serve/**", "templates/**", "space/**"]
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      DARK_API_KEY: ${{ secrets.DARK_API_KEY }}
+      HF_TOKEN_SPACE: ${{ secrets.HF_TOKEN_SPACE }}
+      HF_SPACE: ${{ vars.HF_SPACE }}
+      MODEL_REPO: ${{ vars.MODEL_REPO }}
+      VERIFY_DEFAULT: ${{ vars.VERIFY_DEFAULT }}
+      MEMORY: ${{ vars.MEMORY }}
+      LOG_CONVERSATIONS: ${{ vars.LOG_CONVERSATIONS }}
+      FEEDBACK_REPO: ${{ vars.FEEDBACK_REPO }}
+      CTX_SIZE: ${{ vars.CTX_SIZE }}
+    steps:
+      - name: Skip when not configured
+        id: cfg
+        run: |
+          if [ -z "$HF_TOKEN" ] || [ -z "$HF_SPACE" ]; then
+            echo "HF_TOKEN secret or HF_SPACE variable not set - skipping deploy"; echo "skip=1" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.cfg.outputs.skip != '1'
+      - uses: actions/setup-python@v5
+        if: steps.cfg.outputs.skip != '1'
+        with:
+          python-version: "3.12"
+      - run: pip install -q "huggingface_hub>=0.24"
+        if: steps.cfg.outputs.skip != '1'
+      - name: Deploy
+        if: steps.cfg.outputs.skip != '1' && !inputs.restart_only
+        run: python scripts/deploy_space.py --space "$HF_SPACE" --model-repo "$MODEL_REPO"
+      - name: Restart
+        if: steps.cfg.outputs.skip != '1' && inputs.restart_only
+        run: python scripts/deploy_space.py --space "$HF_SPACE" --restart-only

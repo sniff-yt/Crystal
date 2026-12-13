@@ -1,0 +1,52 @@
+name: Train on Kaggle
+
+# Pushes kaggle/train.py (bundled) to Kaggle as a GPU (T4) + internet script kernel and starts it.
+# Repo secrets:  KAGGLE_USERNAME, KAGGLE_KEY   (Kaggle -> Settings -> API -> Create New Token)
+# Kaggle secrets (on the kernel): HF_TOKEN, HF_REPO  - see README step 3.
+on:
+  workflow_dispatch:
+    inputs:
+      poll:
+        description: "Wait for the Kaggle run and report its result (max ~5.8 h, GitHub's job limit)"
+        type: boolean
+        default: false
+      train_hours:
+        description: "Hard limit for the training loop in hours (Kaggle session limit is 12 h)"
+        default: "7.5"
+
+concurrency: kaggle-train
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+      KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check secrets
+        run: |
+          if [ -z "$KAGGLE_USERNAME" ] || [ -z "$KAGGLE_KEY" ]; then
+            echo "::error::Add repo secrets KAGGLE_USERNAME and KAGGLE_KEY (Settings -> Secrets and variables -> Actions)"; exit 1
+          fi
+      - run: pip install -q kaggle
+      - name: Build kernel bundle
+        run: python kaggle/build_kernel.py --out build/kernel --username "$KAGGLE_USERNAME" --train-hours "${{ inputs.train_hours }}"
+      - name: Push and start the kernel
+        run: kaggle kernels push -p build/kernel
+      - name: Poll status
+        if: ${{ inputs.poll }}
+        run: bash scripts/kaggle_wait.sh "$KAGGLE_USERNAME/dark-model-train" 340
+      - name: Download kernel log
+        if: ${{ always() && inputs.poll }}
+        run: kaggle kernels output "$KAGGLE_USERNAME/dark-model-train" -p build/output || true
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && inputs.poll }}
+        with:
+          name: kaggle-output
+          path: build/output
+          if-no-files-found: ignore

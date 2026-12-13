@@ -1,0 +1,7 @@
+build/
+__pycache__/
+*.pyc
+*.gguf
+serve/data/
+.env
+dark.env
