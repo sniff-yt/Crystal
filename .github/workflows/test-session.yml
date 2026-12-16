@@ -11,8 +11,8 @@ on:
         description: "API key clients must send (Bearer)"
         required: true
       model_url:
-        description: "Download link for dark-Q4_K_M.gguf (Kaggle output link, fresh)"
-        required: true
+        description: "Download link for dark-Q4_K_M.gguf (only needed when not cached)"
+        default: ""
       sha256:
         description: "Expected sha256 of the GGUF (optional)"
         default: ""
@@ -32,9 +32,25 @@ jobs:
           echo "::add-mask::$U"
           echo "MODEL_URL=$U" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
+      # Cache llama.cpp, cloudflared, the memory model and Crystal's GGUF so later sessions skip
+      # downloading and installing (GitHub drops a cache after 7 days unused; then it rebuilds once).
+      - name: Restore cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/dark/bin
+            ~/dark/models
+            ~/m
+          key: dark-${{ inputs.sha256 }}-b13171-v1
+          restore-keys: dark-
       - name: Get model
         run: |
           mkdir -p ~/m && cd ~/m
+          if [ -s dark-Q4_K_M.gguf ] && { [ -z "${{ inputs.sha256 }}" ] || echo "${{ inputs.sha256 }}  dark-Q4_K_M.gguf" | sha256sum -c --status; }; then
+            echo "model from cache"; exit 0
+          fi
+          [ -n "$MODEL_URL" ] && [ "$MODEL_URL" != "null" ] || { echo "no cached model and no model_url"; exit 1; }
           curl -fL --retry 3 -o dark-Q4_K_M.gguf "$MODEL_URL"
           ls -la dark-Q4_K_M.gguf
           if [ -n "${{ inputs.sha256 }}" ]; then echo "${{ inputs.sha256 }}  dark-Q4_K_M.gguf" | sha256sum -c; fi
@@ -51,6 +67,15 @@ jobs:
           echo "$URL/v1" > url.txt && date -u +%FT%TZ >> url.txt
           git add url.txt && git -c user.name=dark-bot -c user.email=actions@github.com commit -qm "test session url"
           git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" session
+      - name: Save cache now (so it's kept even if the session is stopped early)
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/dark/bin
+            ~/dark/models
+            ~/m
+          key: dark-${{ inputs.sha256 }}-b13171-v1
       - name: Smoke test
         run: |
           curl -s -H "Authorization: Bearer $API_KEY" -H 'Content-Type: application/json' \
