@@ -16,6 +16,8 @@ on:
       sha256:
         description: "Expected sha256 of the GGUF (optional)"
         default: ""
+permissions:
+  contents: write
 jobs:
   serve:
     runs-on: ubuntu-latest
@@ -44,6 +46,11 @@ jobs:
           URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' ~/dark/tunnel.log | head -1)
           echo "DARK_URL=$URL/v1" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "::notice title=DARK_URL::$URL/v1"
+          # publish the temporary URL (not the key) on branch "session" so it can be read while the job runs
+          cd "$(mktemp -d)" && git init -q && git checkout -q -b session
+          echo "$URL/v1" > url.txt && date -u +%FT%TZ >> url.txt
+          git add url.txt && git -c user.name=dark-bot -c user.email=actions@github.com commit -qm "test session url"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" session
       - name: Smoke test
         run: |
           curl -s -H "Authorization: Bearer $API_KEY" -H 'Content-Type: application/json' \
