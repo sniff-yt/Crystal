@@ -16,6 +16,12 @@ on:
       sha256:
         description: "Expected sha256 of the GGUF (optional)"
         default: ""
+      eval:
+        description: "Run the eval checks and publish results (branch eval)"
+        default: "false"
+      tunnel:
+        description: "Open a public URL"
+        default: "true"
 permissions:
   contents: write
 jobs:
@@ -56,9 +62,10 @@ jobs:
           if [ -n "${{ inputs.sha256 }}" ]; then echo "${{ inputs.sha256 }}  dark-Q4_K_M.gguf" | sha256sum -c; fi
       - name: Install and start
         run: |
-          MODEL_FILE=$HOME/m/dark-Q4_K_M.gguf PORT=8080 MEMORY=1 TUNNEL=1 bash serve/install_linux.sh | tee install.log
+          MODEL_FILE=$HOME/m/dark-Q4_K_M.gguf PORT=8080 MEMORY=1 TUNNEL=$([ "${{ inputs.tunnel }}" = true ] && echo 1 || echo 0) bash serve/install_linux.sh | tee install.log
           for i in $(seq 1 90); do curl -sf -H "Authorization: Bearer $API_KEY" http://127.0.0.1:8080/v1/models >/dev/null && break; sleep 5; done
           curl -sf -H "Authorization: Bearer $API_KEY" http://127.0.0.1:8080/v1/models
+          [ "${{ inputs.tunnel }}" = true ] || exit 0
           URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' ~/dark/tunnel.log | head -1)
           echo "DARK_URL=$URL/v1" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "::notice title=DARK_URL::$URL/v1"
@@ -82,6 +89,14 @@ jobs:
             http://127.0.0.1:8080/v1/chat/completions \
             -d '{"model":"dark","messages":[{"role":"user","content":"Write a Python function that reverses a string."}],"max_tokens":200}' | tee smoke.json
           python3 -c "import json;d=json.load(open('smoke.json'));t=d.get('timings',{}).get('predicted_per_second');print('\nOK tokens/s:',t);print('::notice title=SMOKE::tokens/s=%s'%t)"
+      - name: Eval
+        if: inputs.eval == 'true'
+        run: |
+          BASE=http://127.0.0.1:8080/v1 python3 tests/eval_session.py | tee eval.log
+          cp eval_results.json eval.log "$(mktemp -d)" 2>/dev/null; D=$(mktemp -d); cp eval_results.json eval.log "$D"; cd "$D"
+          git init -q && git checkout -q -b eval && date -u +%FT%TZ > when.txt
+          git add . && git -c user.name=dark-bot -c user.email=actions@github.com commit -qm "eval results"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" eval
       - name: Stay up
         run: |
           M=${{ inputs.minutes }}; [ "$M" -gt 330 ] && M=330
