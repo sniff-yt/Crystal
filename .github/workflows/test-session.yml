@@ -1,0 +1,58 @@
+name: Test session (temporary Dark API)
+# Runs Dark on a free GitHub runner (4 CPU, 16 GB RAM) for a short test session and
+# prints a temporary public URL. For testing only: GitHub's terms don't allow Actions as a live server.
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "How long to keep it up (max 330)"
+        default: "60"
+      api_key:
+        description: "API key clients must send (Bearer)"
+        required: true
+      model_url:
+        description: "Download link for dark-Q4_K_M.gguf (Kaggle output link, fresh)"
+        required: true
+      sha256:
+        description: "Expected sha256 of the GGUF (optional)"
+        default: ""
+jobs:
+  serve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    steps:
+      - name: Hide key
+        run: |
+          KEY=$(jq -r '.inputs.api_key' "$GITHUB_EVENT_PATH")
+          echo "::add-mask::$KEY"
+          echo "API_KEY=$KEY" >> "$GITHUB_ENV"
+          U=$(jq -r '.inputs.model_url' "$GITHUB_EVENT_PATH")
+          echo "::add-mask::$U"
+          echo "MODEL_URL=$U" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      - name: Get model
+        run: |
+          mkdir -p ~/m && cd ~/m
+          curl -fL --retry 3 -o dark-Q4_K_M.gguf "$MODEL_URL"
+          ls -la dark-Q4_K_M.gguf
+          if [ -n "${{ inputs.sha256 }}" ]; then echo "${{ inputs.sha256 }}  dark-Q4_K_M.gguf" | sha256sum -c; fi
+      - name: Install and start
+        run: |
+          MODEL_FILE=$HOME/m/dark-Q4_K_M.gguf PORT=8080 MEMORY=1 TUNNEL=1 bash serve/install_linux.sh | tee install.log
+          for i in $(seq 1 90); do curl -sf -H "Authorization: Bearer $API_KEY" http://127.0.0.1:8080/v1/models >/dev/null && break; sleep 5; done
+          curl -sf -H "Authorization: Bearer $API_KEY" http://127.0.0.1:8080/v1/models
+          URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' ~/dark/tunnel.log | head -1)
+          echo "DARK_URL=$URL/v1" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Smoke test
+        run: |
+          curl -s -H "Authorization: Bearer $API_KEY" -H 'Content-Type: application/json' \
+            http://127.0.0.1:8080/v1/chat/completions \
+            -d '{"model":"dark","messages":[{"role":"user","content":"Write a Python function that reverses a string."}],"max_tokens":200}' | tee smoke.json
+          python3 -c "import json;d=json.load(open('smoke.json'));print('\nOK tokens/s:',d.get('timings',{}).get('predicted_per_second'))"
+      - name: Stay up
+        run: |
+          M=${{ inputs.minutes }}; [ "$M" -gt 330 ] && M=330
+          echo "Up for $M minutes"; sleep $((M*60))
+      - name: Logs
+        if: always()
+        run: tail -n 80 ~/dark/dark.log || true

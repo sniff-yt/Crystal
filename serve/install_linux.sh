@@ -15,7 +15,7 @@ SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/dark}"
 LLAMA_CPP_TAG="${LLAMA_CPP_TAG:-b13171}"
 PORT="${PORT:-8080}"
-: "${MODEL_REPO:?set MODEL_REPO=<your-hf-user>/dark-model}"
+[ -n "${MODEL_REPO:-}${MODEL_FILE:-}" ] || { echo "set MODEL_REPO=<hf-user>/dark-model or MODEL_FILE=/path/dark.gguf"; exit 1; }
 if [ -z "${API_KEY:-}" ]; then
   API_KEY="dark-$(head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   echo "No API_KEY given; generated one: $API_KEY"
@@ -55,7 +55,8 @@ python3 -c "import huggingface_hub" 2>/dev/null || \
 umask 077
 cat > "$INSTALL_DIR/dark.env" <<EOF
 PORT=$PORT
-MODEL_REPO=$MODEL_REPO
+MODEL_REPO=${MODEL_REPO:-}
+MODEL_FILE=${MODEL_FILE:-}
 MODEL_GGUF=${MODEL_GGUF:-dark-Q4_K_M.gguf}
 MODEL_DIR=$INSTALL_DIR/models
 DATA_DIR=$INSTALL_DIR/state
