@@ -14,6 +14,12 @@ Features (each one off unless turned on):
                   Per-request opt-out: header `X-Dark-Log: 0`. Pushed to a private HF dataset
                   (FEEDBACK_REPO) every LOG_PUSH_MINUTES when HF_TOKEN is set.
   * Feedback      POST /v1/feedback {"id": "<completion id>", "rating": "up"|"down", "comment": "..."}
+  * Agent mode    header `X-Dark-Agent: 1` (Crystal v2): a `run_code` tool is added to the request; when the
+                  model calls it, the proxy runs the Python in a sandboxed subprocess (own temp dir, timeout,
+                  CPU/memory/file-size limits, no inherited env) and feeds the output back, up to AGENT_MAX_STEPS
+                  rounds, so the model can test its own code. Other tool calls go back to the client as usual.
+                  The sandbox is a plain subprocess, not a container: only enable it behind your API key.
+                  AGENT_RUN_CODE=0 turns it off.
 
 Python standard library only (huggingface_hub is used for the push if it is installed).
 """
@@ -23,7 +29,11 @@ import json
 import math
 import os
 import re
+import signal
 import sqlite3
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -54,6 +64,10 @@ HF_TOKEN = os.environ.get("HF_TOKEN", "")
 FEEDBACK_REPO = os.environ.get("FEEDBACK_REPO", "")
 LOG_PUSH_MINUTES = float(os.environ.get("LOG_PUSH_MINUTES", "30"))
 UPSTREAM_TIMEOUT = float(os.environ.get("UPSTREAM_TIMEOUT", "900"))
+AGENT_RUN_CODE = _flag("AGENT_RUN_CODE", "1")
+AGENT_MAX_STEPS = int(os.environ.get("AGENT_MAX_STEPS", "6"))
+AGENT_CODE_TIMEOUT = int(os.environ.get("AGENT_CODE_TIMEOUT", "20"))
+AGENT_MEM_MB = int(os.environ.get("AGENT_MEM_MB", "1024"))
 
 DEFAULT_SYSTEM = ("You are Dark, a helpful AI assistant made for coding and multi-step agent tasks. Think step by "
                   "step, check your work before you answer, and say plainly when you are not sure. When tools are "
@@ -328,6 +342,77 @@ def push_loop():
             print("push failed:", str(e)[:300], flush=True)
 
 
+# ----------------------------------------------------------------------------- agent mode: run_code
+def _load_run_code_tool():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent_tools.json")
+    try:
+        for t in json.load(open(path)):
+            if t["function"]["name"] == "run_code":
+                return t
+    except Exception:
+        pass
+    return {"type": "function", "function": {"name": "run_code",
+            "description": "Run Python code in a sandbox and return stdout, stderr and the exit code. Use it to test code, check math and verify results before answering.",
+            "parameters": {"type": "object", "properties": {"code": {"type": "string", "description": "Python source to run."},
+                           "timeout": {"type": "integer", "description": "Seconds before the run is stopped (default 20)."}},
+                           "required": ["code"]}}}
+
+
+RUN_CODE_TOOL = _load_run_code_tool()
+
+
+def format_run(rc, out, err, timeout=None):
+    """Same format the model was trained on (kaggle/train_v2.py)."""
+    out, err = (out or "")[-4000:], (err or "")[-4000:]
+    head = "exit_code: timeout after %ss" % timeout if rc is None else "exit_code: %d" % rc
+    return "%s\nstdout:\n%s\nstderr:\n%s" % (head, out.rstrip("\n"), err.rstrip("\n"))
+
+
+def run_code_sandbox(code, timeout=None):
+    try:
+        t = int(timeout or AGENT_CODE_TIMEOUT)
+    except (TypeError, ValueError):
+        t = AGENT_CODE_TIMEOUT
+    t = max(1, min(t, AGENT_CODE_TIMEOUT))
+    mem = AGENT_MEM_MB * 1024 * 1024
+
+    def limits():
+        try:
+            import resource
+            resource.setrlimit(resource.RLIMIT_CPU, (t + 1, t + 1))
+            resource.setrlimit(resource.RLIMIT_AS, (mem, mem))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (10 * 2**20, 10 * 2**20))
+        except Exception:
+            pass
+
+    with tempfile.TemporaryDirectory(prefix="dark-run-") as d:
+        with open(os.path.join(d, "main.py"), "w") as f:
+            f.write(code or "")
+        p = subprocess.Popen([sys.executable, "-I", "main.py"], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             stdin=subprocess.DEVNULL, text=True, start_new_session=True, preexec_fn=limits,
+                             env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": d, "PYTHONDONTWRITEBYTECODE": "1"})
+        try:
+            out, err = p.communicate(timeout=t)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except Exception:
+                p.kill()
+            out, err = p.communicate()
+            return format_run(None, out, (err or "").replace(d + "/", ""), t)
+        return format_run(p.returncode, out, (err or "").replace(d + "/", ""))
+
+
+def _args(tc):
+    a = (tc.get("function") or {}).get("arguments")
+    if isinstance(a, str):
+        try:
+            a = json.loads(a)
+        except Exception:
+            a = {"code": a}
+    return a if isinstance(a, dict) else {}
+
+
 # ----------------------------------------------------------------------------- HTTP handler
 def sse_from_message(cid, model, msg):
     """Turn a finished (non-stream) message into OpenAI streaming chunks."""
@@ -351,7 +436,7 @@ class Handler(BaseHTTPRequestHandler):
     # --- helpers
     def _cors(self):
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Dark-Verify, X-Dark-Memory, X-Dark-Log")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Dark-Verify, X-Dark-Memory, X-Dark-Log, X-Dark-Agent")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 
     def _json(self, code, obj, extra=None):
@@ -508,6 +593,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 print("memory lookup failed:", str(e)[:200], flush=True)
 
+        if AGENT_RUN_CODE and self._hdr_flag("X-Dark-Agent", False):
+            return self._agent(body, orig if do_log else None, mems)
         if not verify:
             return self._forward_chat(body, orig if do_log else None, mems)
 
@@ -530,6 +617,43 @@ class Handler(BaseHTTPRequestHandler):
             return self._end_stream()
         final_body = revision_body(body, draft["choices"][0]["message"], critique)
         return self._forward_chat(final_body, orig if do_log else None, mems, verify_info=("revised", score), extra=hdr)
+
+    def _agent(self, body, log_req, mems):
+        """Agent mode: let the model call run_code, run it here, feed the result back, repeat."""
+        stream = bool(body.pop("stream", False))
+        body.pop("stream_options", None)
+        tools = list(body.get("tools") or [])
+        if not any((t.get("function") or {}).get("name") == "run_code" for t in tools):
+            tools.append(RUN_CODE_TOOL)
+        body["tools"] = tools
+        msgs, steps, ran = list(body["messages"]), 0, []
+        while True:
+            resp = upstream_json("/v1/chat/completions", dict(body, messages=msgs, stream=False))
+            msg = resp["choices"][0]["message"]
+            calls = msg.get("tool_calls") or []
+            mine = [c for c in calls if (c.get("function") or {}).get("name") == "run_code"]
+            if not calls or len(mine) != len(calls) or steps >= AGENT_MAX_STEPS:
+                break   # final answer, or a tool the client must run
+            msgs.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
+            for c in calls:
+                a = _args(c)
+                out = run_code_sandbox(a.get("code", ""), a.get("timeout"))
+                msgs.append({"role": "tool", "tool_call_id": c.get("id") or "", "content": out})
+                ran.append({"code": a.get("code", "")[:4000], "output": out[:4000]})
+            steps += 1
+        resp["model"] = body["model"]
+        resp["dark_agent_steps"] = ran
+        cid = resp.get("id") or "chatcmpl-" + uuid.uuid4().hex
+        hdr = {"X-Dark-Agent-Steps": str(steps)}
+        if log_req is not None:
+            log_completion(cid, log_req, msg, memories=mems)
+        if not stream:
+            return self._json(200, resp, hdr)
+        self._start_stream(hdr)
+        for ch in sse_from_message(cid, body["model"], msg):
+            self._chunk(b"data: " + json.dumps(ch).encode() + b"\n\n")
+        self._chunk(b"data: [DONE]\n\n")
+        return self._end_stream()
 
     def _forward_chat(self, body, log_req, mems, verify_info=(None, None), extra=None):
         stream = bool(body.get("stream"))

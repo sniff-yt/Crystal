@@ -6,6 +6,9 @@
 #   MODEL_REPO=<you>/dark-model API_KEY=<pick-a-secret> bash serve/install_linux.sh
 #   ~/dark/run.sh            # start in the foreground (or it is started for you, see below)
 #
+# Crystal v2 (vision): also set MODEL_GGUF=crystal-v2-Q4_K_M.gguf and MMPROJ_GGUF=crystal-v2-mmproj-f16.gguf
+# (or MMPROJ_FILE=/path/to/mmproj.gguf); the v2 chat template is then used automatically.
+#
 # Options (env): INSTALL_DIR (~/dark), LLAMA_CPP_TAG (b13171), PORT (8080), CTX_SIZE (auto),
 #                MEMORY / VERIFY_DEFAULT / LOG_CONVERSATIONS (0/1), FEEDBACK_REPO, HF_TOKEN,
 #                TUNNEL=1 to get a public https URL through a Cloudflare quick tunnel (no account).
@@ -44,8 +47,14 @@ if ! LD_LIBRARY_PATH="$INSTALL_DIR/bin" "$INSTALL_DIR/bin/llama-server" --versio
   exit 1
 fi
 
-cp "$SRC/serve/start.sh" "$SRC/serve/proxy.py" "$INSTALL_DIR/"
+cp "$SRC/serve/start.sh" "$SRC/serve/proxy.py" "$SRC/serve/agent_tools.json" "$SRC/serve/browser_tool.py" "$INSTALL_DIR/"
 cp "$SRC/templates/chat_template.jinja" "$INSTALL_DIR/chat_template.jinja"
+cp "$SRC/templates/chat_template_v2.jinja" "$INSTALL_DIR/chat_template_v2.jinja"
+TEMPLATE_FILE="$INSTALL_DIR/chat_template.jinja"
+# v2 GGUF or any vision projector -> v2 template (images, /think, Crystal system prompt)
+if [ -n "${MMPROJ_GGUF:-}${MMPROJ_FILE:-}" ] || [[ "${MODEL_GGUF:-}" == crystal-v2* ]]; then
+  TEMPLATE_FILE="$INSTALL_DIR/chat_template_v2.jinja"
+fi
 chmod +x "$INSTALL_DIR/start.sh"
 python3 -c "import huggingface_hub" 2>/dev/null || \
   pip3 install --user -q huggingface_hub 2>/dev/null || \
@@ -62,7 +71,9 @@ MODEL_DIR=$INSTALL_DIR/models
 DATA_DIR=$INSTALL_DIR/state
 LLAMA_SERVER=$INSTALL_DIR/bin/llama-server
 LD_LIBRARY_PATH=$INSTALL_DIR/bin
-CHAT_TEMPLATE_FILE=$INSTALL_DIR/chat_template.jinja
+CHAT_TEMPLATE_FILE=$TEMPLATE_FILE
+MMPROJ_FILE=${MMPROJ_FILE:-}
+MMPROJ_GGUF=${MMPROJ_GGUF:-}
 API_KEY=$API_KEY
 CTX_SIZE=${CTX_SIZE:-auto}
 KV_TYPE=${KV_TYPE:-q8_0}
@@ -81,7 +92,9 @@ EOF
 cat > "$INSTALL_DIR/update.sh" <<EOF
 #!/usr/bin/env bash
 # Pull the newest GGUF from the model repo and restart.
+. "$INSTALL_DIR/dark.env"
 rm -f "$INSTALL_DIR/models/\${MODEL_GGUF:-dark-Q4_K_M.gguf}"
+[ -n "\${MMPROJ_GGUF:-}" ] && rm -f "$INSTALL_DIR/models/\$MMPROJ_GGUF"
 if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files dark.service >/dev/null 2>&1; then
   sudo systemctl restart dark
 else

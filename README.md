@@ -13,6 +13,27 @@ browsing-style tool use), trained for free on a Kaggle T4 and served as an **Ope
 
 ---
 
+## Crystal v2 (vision + agent) - training launched, untested
+
+`kaggle/train_v2.py` fine-tunes **Qwen3-VL-4B-Instruct** (Apache-2.0, 256K native context, image input) with a 4-bit
+LoRA on one Kaggle T4. Build and push: `python kaggle/build_kernel.py --v2 --out build/kernel-v2 && python scripts/kaggle_push.py build/kernel-v2`
+(kernel `crystaldeveloper/crystal-v2-train`). Outputs in the kernel's `crystal-v2/` folder:
+`crystal-v2-Q4_K_M.gguf`, `crystal-v2-mmproj-f16.gguf` (vision projector), `lora/`, `mix_stats.json`, `chat_template.jinja`.
+
+- **Data:** the v1 text mix (scaled down), ~30% vision rows (GUI pointing, docs/charts, screenshot->HTML), Mind2Web browser
+  trajectories, and synthetic code-test loops / arithmetic / form filling where every tool output comes from really running
+  the code. Licenses: [DATASETS.md](DATASETS.md#crystal-v2-vision--agent---kaggletrain_v2py).
+- **Tools it is trained on:** `serve/agent_tools.json` (browser_screenshot/click/type/scroll/navigate, run_code, ask_user, confirm).
+  Clicks use x,y on a 0-1000 scale. It is trained to call `confirm` before submitting forms, paying, or changing accounts.
+- **Thinking:** add `/think` to a message for a `<think>...</think>` answer (llama-server returns it as `reasoning_content`).
+- **Serving:** `MODEL_GGUF=crystal-v2-Q4_K_M.gguf MMPROJ_GGUF=crystal-v2-mmproj-f16.gguf` (or `MMPROJ_FILE=`) makes
+  `start.sh` pass `--mmproj` to llama-server (still `--jinja`); `install_linux.sh` then picks `chat_template_v2.jinja`.
+- **Agent mode:** send header `X-Dark-Agent: 1` and the proxy adds a `run_code` tool, runs the model's Python in a sandboxed
+  subprocess (timeout, CPU/memory limits) and feeds the result back (`AGENT_MAX_STEPS`, `AGENT_CODE_TIMEOUT`, `AGENT_RUN_CODE=0` to disable).
+- **Browser:** `serve/browser_tool.py` is an **untested** Playwright executor for the browser_* tools.
+
+---
+
 ## Why this base model
 
 | Candidate | License | Native context | Notes |

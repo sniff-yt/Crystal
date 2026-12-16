@@ -1,0 +1,43 @@
+[
+  {"type": "function", "function": {"name": "browser_screenshot",
+    "description": "Take a screenshot of the current browser page. Returns the image and, when available, a list of interactive elements with ids like [3].",
+    "parameters": {"type": "object", "properties": {}}}},
+  {"type": "function", "function": {"name": "browser_click",
+    "description": "Click on the page. Give either x and y (0-1000 scale relative to the last screenshot: 0,0 is top-left, 1000,1000 is bottom-right) or an element id from the screenshot's element list.",
+    "parameters": {"type": "object", "properties": {
+      "x": {"type": "integer", "description": "Horizontal position, 0-1000."},
+      "y": {"type": "integer", "description": "Vertical position, 0-1000."},
+      "element": {"type": "string", "description": "Element id such as [4], if known."}}}}},
+  {"type": "function", "function": {"name": "browser_type",
+    "description": "Type text into a field. Target it by element id or by x,y (0-1000 scale); without a target, types into the focused field. press_enter submits, so only use it after any needed confirmation.",
+    "parameters": {"type": "object", "properties": {
+      "text": {"type": "string", "description": "Text to type."},
+      "element": {"type": "string", "description": "Element id such as [2]."},
+      "x": {"type": "integer"}, "y": {"type": "integer"},
+      "press_enter": {"type": "boolean", "description": "Press Enter after typing (default false)."}},
+      "required": ["text"]}}},
+  {"type": "function", "function": {"name": "browser_scroll",
+    "description": "Scroll the current page.",
+    "parameters": {"type": "object", "properties": {
+      "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+      "amount": {"type": "integer", "description": "Pixels to scroll (default 600)."}},
+      "required": ["direction"]}}},
+  {"type": "function", "function": {"name": "browser_navigate",
+    "description": "Open a URL in the browser.",
+    "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}},
+  {"type": "function", "function": {"name": "run_code",
+    "description": "Run Python code in a sandbox and return stdout, stderr and the exit code. Use it to test code, check math and verify results before answering.",
+    "parameters": {"type": "object", "properties": {
+      "code": {"type": "string", "description": "Python source to run."},
+      "timeout": {"type": "integer", "description": "Seconds before the run is stopped (default 20)."}},
+      "required": ["code"]}}},
+  {"type": "function", "function": {"name": "ask_user",
+    "description": "Ask the user a question when information is missing (a detail, a choice, a login). Returns the user's answer.",
+    "parameters": {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]}}},
+  {"type": "function", "function": {"name": "confirm",
+    "description": "Get the user's explicit approval before an action that is hard to undo: submitting a form, paying, placing an order, booking, sending a message, or creating, changing or deleting an account. Returns approved or denied.",
+    "parameters": {"type": "object", "properties": {
+      "action": {"type": "string", "description": "What you are about to do."},
+      "details": {"type": "string", "description": "The key details the user should check (amounts, recipients, dates)."}},
+      "required": ["action"]}}}
+]

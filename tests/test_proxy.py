@@ -61,6 +61,18 @@ class FakeLlama(BaseHTTPRequestHandler):
             reply = "FINAL: I'm not sure of the exact year."
         else:
             reply = "DRAFT: It happened in 1875."
+        names = [t["function"]["name"] for t in body.get("tools") or []]
+        if "run_code" in names and msgs[-1]["role"] == "tool":
+            out = msgs[-1]["content"]
+            msg = {"role": "assistant", "content": "Ran it. Tool said: " + out}
+            return self._send({"id": "chatcmpl-ag", "object": "chat.completion", "model": "dark",
+                               "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}]})
+        if "run_code" in names and msgs[-1]["role"] == "user" and msgs[-1]["content"].startswith("AGENT:"):
+            code = msgs[-1]["content"][len("AGENT:"):]
+            msg = {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "rc1", "type": "function", "function": {"name": "run_code", "arguments": json.dumps({"code": code})}}]}
+            return self._send({"id": "chatcmpl-ag", "object": "chat.completion", "model": "dark",
+                               "choices": [{"index": 0, "message": msg, "finish_reason": "tool_calls"}]})
         if body.get("tools") and "weather" in msgs[-1]["content"]:
             msg = {"role": "assistant", "content": "", "tool_calls": [
                 {"type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Pune\"}"}, "id": "c1"}]}
@@ -89,7 +101,7 @@ class ProxyTest(unittest.TestCase):
         cls.fake = ThreadingHTTPServer(("127.0.0.1", cls.up_port), FakeLlama)
         threading.Thread(target=cls.fake.serve_forever, daemon=True).start()
         cls.tmp = tempfile.mkdtemp()
-        env = dict(os.environ, PROXY_PORT=str(cls.port), UPSTREAM="http://127.0.0.1:%d" % cls.up_port,
+        env = dict(os.environ, AGENT_CODE_TIMEOUT="2", PROXY_PORT=str(cls.port), UPSTREAM="http://127.0.0.1:%d" % cls.up_port,
                    EMBED_URL="http://127.0.0.1:%d" % cls.up_port, UPSTREAM_KEY="upkey", API_KEY="k1,k2",
                    MEMORY="1", LOG_CONVERSATIONS="1", DATA_DIR=cls.tmp, EMBED_QUERY_PREFIX="", HF_TOKEN="", FEEDBACK_REPO="")
         cls.proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "serve", "proxy.py")], env=env,
@@ -202,6 +214,38 @@ class ProxyTest(unittest.TestCase):
         self.assertIn(mid, [m["id"] for m in json.loads(d)["data"]])
         r, d = self.req("DELETE", "/v1/memory/" + mid)
         self.assertEqual(r.status, 200)
+
+    def test_agent_mode_runs_code(self):
+        r, d = self.req("POST", "/v1/chat/completions",
+                        {"messages": [{"role": "user", "content": "AGENT:print(17 * 23)"}]}, {"X-Dark-Agent": "1"})
+        self.assertEqual(r.status, 200, d)
+        j = json.loads(d)
+        self.assertIn("391", j["choices"][0]["message"]["content"])
+        self.assertIn("exit_code: 0", j["choices"][0]["message"]["content"])
+        self.assertEqual(r.getheader("X-Dark-Agent-Steps"), "1")
+        self.assertEqual(len(j["dark_agent_steps"]), 1)
+
+    def test_agent_mode_timeout_and_error(self):
+        r, d = self.req("POST", "/v1/chat/completions",
+                        {"messages": [{"role": "user", "content": "AGENT:while True: pass"}]}, {"X-Dark-Agent": "1"})
+        self.assertIn("timeout after 2s", json.loads(d)["choices"][0]["message"]["content"])
+        r, d = self.req("POST", "/v1/chat/completions",
+                        {"messages": [{"role": "user", "content": "AGENT:1/0"}]}, {"X-Dark-Agent": "1"})
+        c = json.loads(d)["choices"][0]["message"]["content"]
+        self.assertIn("exit_code: 1", c)
+        self.assertIn("ZeroDivisionError", c)
+
+    def test_agent_mode_stream(self):
+        r, d = self.req("POST", "/v1/chat/completions",
+                        {"stream": True, "messages": [{"role": "user", "content": "AGENT:print(6*7)"}]}, {"X-Dark-Agent": "1"})
+        self.assertEqual(r.status, 200)
+        self.assertIn(b"42", d)
+        self.assertIn(b"[DONE]", d)
+
+    def test_no_agent_header_no_run_code(self):
+        CALLS.clear()
+        self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "AGENT:print(1)"}]})
+        self.assertFalse(any("run_code" in json.dumps(c.get("tools") or []) for c in CALLS))
 
 
 if __name__ == "__main__":

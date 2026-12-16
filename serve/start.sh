@@ -29,6 +29,8 @@ EMBED_PORT="${EMBED_PORT:-8082}"
 EMBED_REPO="${EMBED_REPO:-CompendiumLabs/bge-small-en-v1.5-gguf}"   # MIT
 EMBED_GGUF="${EMBED_GGUF:-bge-small-en-v1.5-q8_0.gguf}"
 CHAT_TEMPLATE_FILE="${CHAT_TEMPLATE_FILE:-}"  # empty = use the template inside the GGUF
+MMPROJ_FILE="${MMPROJ_FILE:-}"                # vision projector .gguf (Crystal v2) -> llama-server --mmproj (image input)
+MMPROJ_GGUF="${MMPROJ_GGUF:-}"                # or its file name in MODEL_REPO, e.g. crystal-v2-mmproj-f16.gguf
 REASONING_FORMAT="${REASONING_FORMAT:-deepseek}"  # <think>..</think> -> message.reasoning_content ("none" keeps it in content)
 export API_KEY="${API_KEY:-}"
 
@@ -53,6 +55,13 @@ if [ -z "$MODEL_FILE" ]; then
   MODEL_FILE="$(fetch "$MODEL_REPO" "$MODEL_GGUF")"
 fi
 
+if [ -z "$MMPROJ_FILE" ] && [ -n "$MMPROJ_GGUF" ] && [ -n "$MODEL_REPO" ]; then
+  MMPROJ_FILE="$(fetch "$MODEL_REPO" "$MMPROJ_GGUF")" || { log "mmproj download failed - starting text-only"; MMPROJ_FILE=""; }
+fi
+if [ -n "$MMPROJ_FILE" ] && [ ! -s "$MMPROJ_FILE" ]; then
+  log "MMPROJ_FILE $MMPROJ_FILE not found - starting text-only"; MMPROJ_FILE=""
+fi
+
 # ---------------------------------------------------------------- context from RAM
 mem_gb() {
   local lim=""
@@ -74,6 +83,10 @@ fi
 ARGS=(-m "$MODEL_FILE" --alias "$MODEL_ALIAS" -c "$CTX_SIZE" -t "$THREADS" -np "$PARALLEL"
       --jinja -fa on -ctk "$KV_TYPE" -ctv "$KV_TYPE" --no-webui --reasoning-format "$REASONING_FORMAT")
 [ -n "$CHAT_TEMPLATE_FILE" ] && ARGS+=(--chat-template-file "$CHAT_TEMPLATE_FILE")
+if [ -n "$MMPROJ_FILE" ]; then
+  ARGS+=(--mmproj "$MMPROJ_FILE")
+  log "vision on: --mmproj $MMPROJ_FILE"
+fi
 if [ "$ROPE_SCALING" = "yarn" ]; then
   ARGS+=(--rope-scaling yarn --rope-scale "$ROPE_SCALE" --yarn-orig-ctx "$YARN_ORIG_CTX")
 fi

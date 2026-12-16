@@ -7,6 +7,7 @@ config are embedded into the script. Output: <out>/train.py + <out>/kernel-metad
   python kaggle/build_kernel.py --out build/kernel                       # first training
   python kaggle/build_kernel.py --out build/kernel --mode grow \\
          --feedback build/feedback.jsonl                                  # growth run
+  python kaggle/build_kernel.py --v2 --out build/kernel-v2               # Crystal v2 (vision + agent)
 """
 import argparse
 import json
@@ -19,7 +20,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="build/kernel")
     ap.add_argument("--username", default=os.environ.get("KAGGLE_USERNAME") or "crystaldeveloper")
-    ap.add_argument("--slug", default="dark-model-train")
+    ap.add_argument("--slug", default=None, help="default: dark-model-train (v1), crystal-v2-train (v2)")
+    ap.add_argument("--v2", action="store_true", help="Crystal v2: Qwen3-VL vision + agent training (kaggle/train_v2.py)")
     ap.add_argument("--mode", choices=["full", "grow"], default="full")
     ap.add_argument("--feedback", help="JSONL of good-rated chats (grow mode)")
     ap.add_argument("--train-hours", type=float, default=None)
@@ -27,8 +29,16 @@ def main():
                     help="grow mode: fraction of the original mix replayed to avoid forgetting")
     a = ap.parse_args()
 
+    slug = a.slug or ("crystal-v2-train" if a.v2 else "dark-model-train")
+    script = "train_v2.py" if a.v2 else "train.py"
+    embed = ("templates/chat_template.jinja", "data/dark_core.jsonl")
+    if a.v2:
+        if a.mode != "full":
+            raise SystemExit("--v2 supports --mode full only")
+        embed = ("templates/chat_template_v2.jinja", "data/dark_core.jsonl", "data/crystal_v2_core.jsonl",
+                 "serve/agent_tools.json", "kaggle/train.py")
     files = {}
-    for rel in ("templates/chat_template.jinja", "data/dark_core.jsonl"):
+    for rel in embed:
         with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
             files[rel] = f.read()
     cfg = {"mode": a.mode}
@@ -42,7 +52,7 @@ def main():
         cfg["train_hours"] = a.train_hours
     files["run_config.json"] = json.dumps(cfg)
 
-    with open(os.path.join(ROOT, "kaggle", "train.py"), encoding="utf-8") as f:
+    with open(os.path.join(ROOT, "kaggle", script), encoding="utf-8") as f:
         src = f.read()
     if MARK not in src:
         raise SystemExit("embed marker not found in train.py")
@@ -50,7 +60,9 @@ def main():
 
     with open(os.path.join(ROOT, "kaggle", "kernel-metadata.json"), encoding="utf-8") as f:
         meta = json.load(f)
-    meta["id"] = "%s/%s" % (a.username, a.slug)
+    meta["id"] = "%s/%s" % (a.username, slug)
+    if a.v2:
+        meta["title"] = "Crystal v2 Train"
     meta["code_file"] = "train.py"
 
     os.makedirs(a.out, exist_ok=True)
