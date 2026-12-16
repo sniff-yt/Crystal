@@ -1,0 +1,62 @@
+[
+ {
+  "test": "models list",
+  "pass": true,
+  "secs": 0.0,
+  "note": "['dark']"
+ },
+ {
+  "test": "coding: longest palindrome (runs tests)",
+  "pass": true,
+  "secs": 16.1,
+  "note": "tok/s=10.535783591721147 "
+ },
+ {
+  "test": "bug fix (runs tests)",
+  "pass": true,
+  "secs": 9.8,
+  "note": ""
+ },
+ {
+  "test": "tool call",
+  "pass": true,
+  "secs": 12.9,
+  "note": "[{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"arguments\": \"{\\\"city\\\": \\\"Hyderabad\\\", \\\"unit\\\": \\\"c\\\"}\"}, \"id\": \"oGQhFPtOmHnNbBQGinDhsO1azsD7hfIN\"}]"
+ },
+ {
+  "test": "tool call (use result)",
+  "pass": true,
+  "secs": 4.2,
+  "note": "The current weather in Hyderabad is 24 degrees Celsius with clear skies."
+ },
+ {
+  "test": "no tool when not needed",
+  "pass": false,
+  "secs": 1.4,
+  "note": "401"
+ },
+ {
+  "test": "admits unknown",
+  "pass": true,
+  "secs": 4.1,
+  "note": "i'm sorry, i'm unable to provide that information as i don't have real-time data access or the ability to perform financial calculations."
+ },
+ {
+  "test": "verify mode",
+  "pass": true,
+  "secs": 9.0,
+  "note": "hdr={'X-Dark-Verify': 'draft-ok', 'X-Dark-Verify-Score': '10.0'} | list.sort() returns None."
+ },
+ {
+  "test": "long context ~20K tokens",
+  "pass": false,
+  "secs": 0,
+  "note": "error: TimeoutError('timed out')"
+ },
+ {
+  "test": "feedback endpoint",
+  "pass": false,
+  "secs": 0,
+  "note": "error: <HTTPError 404: 'Not Found'>"
+ }
+]
