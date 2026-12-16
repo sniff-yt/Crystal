@@ -43,12 +43,13 @@ jobs:
           curl -sf -H "Authorization: Bearer $API_KEY" http://127.0.0.1:8080/v1/models
           URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' ~/dark/tunnel.log | head -1)
           echo "DARK_URL=$URL/v1" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=DARK_URL::$URL/v1"
       - name: Smoke test
         run: |
           curl -s -H "Authorization: Bearer $API_KEY" -H 'Content-Type: application/json' \
             http://127.0.0.1:8080/v1/chat/completions \
             -d '{"model":"dark","messages":[{"role":"user","content":"Write a Python function that reverses a string."}],"max_tokens":200}' | tee smoke.json
-          python3 -c "import json;d=json.load(open('smoke.json'));print('\nOK tokens/s:',d.get('timings',{}).get('predicted_per_second'))"
+          python3 -c "import json;d=json.load(open('smoke.json'));t=d.get('timings',{}).get('predicted_per_second');print('\nOK tokens/s:',t);print('::notice title=SMOKE::tokens/s=%s'%t)"
       - name: Stay up
         run: |
           M=${{ inputs.minutes }}; [ "$M" -gt 330 ] && M=330
