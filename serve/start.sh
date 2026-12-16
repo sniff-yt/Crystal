@@ -42,7 +42,7 @@ fetch() {  # fetch <repo> <file> -> prints local path
     log "downloading $repo/$file"
     local auth=()
     [ -n "${HF_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $HF_TOKEN")
-    curl -fL --retry 3 "${auth[@]}" -o "$out.part" "https://huggingface.co/$repo/resolve/main/$file"
+    curl -fL --retry 8 --retry-delay 10 --retry-all-errors "${auth[@]}" -o "$out.part" "https://huggingface.co/$repo/resolve/main/$file" || { rm -f "$out.part"; return 1; }
     mv "$out.part" "$out"
   fi
   echo "$out"
@@ -93,8 +93,11 @@ trap cleanup EXIT INT TERM
 "$LLAMA_SERVER" "${ARGS[@]}" --host 127.0.0.1 --port "$LLAMA_PORT" --api-key "$UPSTREAM_KEY" &
 PIDS+=($!)
 
+if [ "$MEMORY" = "1" ] && ! EMB="$(fetch "$EMBED_REPO" "$EMBED_GGUF")"; then
+  log "memory model download failed (Hugging Face busy?) - running WITHOUT memory this time"
+  MEMORY=0
+fi
 if [ "$MEMORY" = "1" ]; then
-  EMB="$(fetch "$EMBED_REPO" "$EMBED_GGUF")"
   "$LLAMA_SERVER" -m "$EMB" --embedding --pooling cls -c 512 -b 512 -ub 512 -t 1 -np 1 --no-webui \
       --host 127.0.0.1 --port "$EMBED_PORT" --api-key "$UPSTREAM_KEY" &
   PIDS+=($!)
