@@ -1239,7 +1239,7 @@ def main():
             pdata.append({"text": f[0], "images": f[2], "img_tokens": f[3]})
         b = collator([pdata[1]])
         log("preflight batch keys %s, image tokens %d (expected %d)" % (
-            list(b.keys()), int((b["input_ids"] == tok.convert_tokens_to_ids("<​|image_pad|>")).sum()), nt))
+            list(b.keys()), int((b["input_ids"] == tok.convert_tokens_to_ids("<|image_pad|>")).sum()), nt))
         t = make_trainer(model, processor, pdata, collator, os.path.join(WORK, "preflight"), 2, 0.0, 1000)
         t.train()
         del t
@@ -1305,7 +1305,7 @@ def main():
                                 "max_img_tokens": MAX_IMG_TOKENS})
         write_stats(OUT, stats)
         log("step-down: %d rows kept, %d skipped (too long for seq %d)" % (len(rows), dropped, MAX_SEQ_LEN))
-        del model, collator
+        model = collator = None   # release the r=32 model before loading the r=16 one
         __import__("gc").collect()
         torch.cuda.empty_cache()
         model, processor, rep = load_model(LORA_R)
