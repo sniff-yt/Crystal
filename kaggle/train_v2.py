@@ -38,6 +38,11 @@ EMBEDDED_FILES = {}  # @@EMBED@@
 for _k, _v in json.loads(EMBEDDED_FILES.get("run_config.json", "{}")).items():
     os.environ.setdefault(_k.upper(), str(_v))
 
+# Memory settings that must exist before torch / unsloth are imported (run 1 died of CUDA OOM at step 0).
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+# Unsloth's "auto" plan kept 16 of 36 layers' activations (5.1 GB) sized on tiny preflight batches; recompute all.
+os.environ.setdefault("UNSLOTH_GC_KEEP_LAYERS", "0")
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(HERE)
 
@@ -59,7 +64,8 @@ def env(name, default):
 # ----------------------------------------------------------------------------- config
 DRY_RUN = env("DRY_RUN", False)
 BASE_MODEL = env("V2_BASE_MODEL", "unsloth/Qwen3-VL-4B-Instruct-unsloth-bnb-4bit")
-MAX_SEQ_LEN = env("MAX_SEQ_LEN", 4096)
+MAX_SEQ_LEN = env("MAX_SEQ_LEN", 2048)            # Unsloth caps Qwen3-VL training at 2048 anyway
+SEQ_MARGIN = env("SEQ_MARGIN", 32)               # counted tokens can differ a little from the processor's
 TRAIN_HOURS = env("TRAIN_HOURS", 7.0)            # hard stop for training, counted from script start
 EST_TOKENS_PER_SEC = env("EST_TOKENS_PER_SEC", 700.0)  # first guess; re-measured at step 30
 LORA_R = env("LORA_R", 32)
@@ -70,7 +76,7 @@ SEED = env("SEED", 3407)
 TEXT_SCALE = env("TEXT_SCALE", 0.55)             # multiplies v1 text caps
 VISION_SCALE = env("VISION_SCALE", 1.0)
 SYNTH_SCALE = env("SYNTH_SCALE", 1.0)
-MAX_IMG_TOKENS = env("MAX_IMG_TOKENS", 1024)     # 1 visual token = 32x32 px for Qwen3-VL
+MAX_IMG_TOKENS = env("MAX_IMG_TOKENS", 256)      # 1 visual token = 32x32 px for Qwen3-VL -> 256 ~ 512x512 px
 SAVE_STEPS = env("SAVE_STEPS", 150)
 DRY_N = env("DRY_N", 4)
 WORK = env("WORK_DIR", "/tmp/crystal")
@@ -79,6 +85,11 @@ GGUF_QUANT = env("GGUF_QUANT", "Q4_K_M")
 OUT_NAME = env("OUT_NAME", "crystal-v2")
 PROCESSOR_PATH = env("PROCESSOR_PATH", "")
 PREFLIGHT = env("PREFLIGHT", True)
+MEM_PREFLIGHT = env("MEM_PREFLIGHT", True)       # 3 steps on the longest rows after the mix is built
+# One automatic step-down if the memory pre-flight OOMs.
+FALLBACK_SEQ_LEN = env("FALLBACK_SEQ_LEN", 1536)
+FALLBACK_IMG_TOKENS = env("FALLBACK_IMG_TOKENS", 192)
+FALLBACK_LORA_R = env("FALLBACK_LORA_R", 16)
 CORE_REPEAT = 3
 os.environ.setdefault("SEED", str(SEED))
 
@@ -127,20 +138,22 @@ def run_python(code, timeout=10):
 
 
 # ----------------------------------------------------------------------------- images
-def prep_image(img):
-    """Resize so the image costs <= MAX_IMG_TOKENS visual tokens, sides multiple of 32. Returns (jpeg bytes, tokens)."""
+def prep_image(img, max_tokens=None):
+    """Resize so the image costs <= max_tokens (default MAX_IMG_TOKENS) visual tokens, sides multiple of 32.
+    Returns (jpeg bytes, tokens)."""
+    max_tokens = max_tokens or MAX_IMG_TOKENS
     from PIL import Image
     if isinstance(img, dict):
         img = Image.open(io.BytesIO(img["bytes"]))
     img = img.convert("RGB")
     w, h = img.size
-    budget = MAX_IMG_TOKENS * 1024.0
+    budget = max_tokens * 1024.0
     s = min(1.0, math.sqrt(budget / float(w * h)))
     W, H = max(32, int(w * s) // 32 * 32), max(32, int(h * s) // 32 * 32)
     if W * H < 65536:                        # processor's min_pixels: grow small images
         f = math.sqrt(65536.0 / (W * H))
         W, H = int(math.ceil(W * f / 32)) * 32, int(math.ceil(H * f / 32)) * 32
-    while (W // 32) * (H // 32) > MAX_IMG_TOKENS:
+    while (W // 32) * (H // 32) > max_tokens:
         if W >= H:
             W -= 32
         else:
@@ -718,7 +731,7 @@ def add_rows(rows, stats, name, group, lic, examples, tok, note=None):
             if not ex or not valid(ex):
                 rej += 1
                 continue
-            f = fit(tok, ex, MAX_SEQ_LEN)
+            f = fit(tok, ex, MAX_SEQ_LEN - SEQ_MARGIN)
         except Exception:
             rej += 1
             continue
@@ -965,12 +978,12 @@ def make_test_image():
     return img
 
 
-def make_trainer(model, processor, data, collator, out_dir, max_steps, lr, save_steps, callbacks=()):
+def make_trainer(model, processor, data, collator, out_dir, max_steps, lr, save_steps, callbacks=(), grad_acc=None):
     import dataclasses
     import inspect
     from unsloth import is_bfloat16_supported as is_bf16_supported
     from trl import SFTTrainer, SFTConfig
-    cfg = dict(per_device_train_batch_size=BATCH, gradient_accumulation_steps=GRAD_ACC, warmup_steps=min(30, max(1, max_steps // 10)),
+    cfg = dict(per_device_train_batch_size=BATCH, gradient_accumulation_steps=grad_acc or GRAD_ACC, warmup_steps=min(30, max(1, max_steps // 10)),
                max_steps=max_steps, learning_rate=lr, lr_scheduler_type="cosine",
                fp16=not is_bf16_supported(), bf16=is_bf16_supported(), optim="adamw_8bit", weight_decay=0.01,
                logging_steps=10, seed=SEED, output_dir=out_dir, save_strategy="steps", save_steps=save_steps,
@@ -987,6 +1000,120 @@ def make_trainer(model, processor, data, collator, out_dir, max_steps, lr, save_
         return SFTTrainer(processing_class=processor.tokenizer, **kw)
     except TypeError:
         return SFTTrainer(tokenizer=processor.tokenizer, **kw)
+
+
+
+# ----------------------------------------------------------------------------- memory helpers
+def set_processor_pixels(processor, max_tokens):
+    """Processor-side cap matching prep_image: <= max_tokens visual tokens (32x32 px each), >= 64 tokens."""
+    ip = getattr(processor, "image_processor", None)
+    if ip is None:
+        return
+    lo, hi = 65536, int(max_tokens) * 1024
+    try:
+        size = dict(getattr(ip, "size", None) or {})
+        size.update({"shortest_edge": lo, "longest_edge": hi})
+        ip.size = size
+    except Exception as e:
+        log("processor size not set: %s" % str(e)[:200])
+    for k, v in (("min_pixels", lo), ("max_pixels", hi)):
+        if hasattr(ip, k):
+            setattr(ip, k, v)
+
+
+def configure_attention(torch):
+    """Keep attention on a memory-efficient SDPA kernel on the T4 (no FlashAttention on sm75).
+
+    Run 1 OOM'd inside the compiled decoder block on a (1, 32, S, S) float32 buffer: SDPA's math fallback,
+    which upcasts fp16 to fp32 and materialises every score. transformers asks SDPA for enable_gqa=True when
+    there is no mask, and on sm75 that combination falls to math. So on pre-Ampere GPUs we expand K/V
+    ourselves (repeat_kv) and let SDPA pick the memory-efficient kernel; if math is still used, it keeps fp16."""
+    info = {}
+    try:
+        torch.backends.cuda.enable_mem_efficient_sdp(True)
+        info["mem_efficient_sdp"] = torch.backends.cuda.mem_efficient_sdp_enabled()
+    except Exception as e:
+        info["mem_efficient_sdp"] = "error: %s" % str(e)[:100]
+    try:
+        torch.backends.cuda.allow_fp16_bf16_reduction_math_sdp(True)
+        info["math_sdp_fp16_reduction"] = True
+    except Exception as e:
+        info["math_sdp_fp16_reduction"] = "unavailable: %s" % str(e)[:100]
+    cap = torch.cuda.get_device_capability(0) if torch.cuda.is_available() else (0, 0)
+    info["capability"] = "%d.%d" % cap
+    if cap < (8, 0):
+        try:
+            import transformers.integrations.sdpa_attention as sd
+            sd.use_gqa_in_sdpa = lambda *a, **k: False
+            info["gqa_in_sdpa"] = "off (repeat_kv)"
+        except Exception as e:
+            info["gqa_in_sdpa"] = "patch failed: %s" % str(e)[:100]
+    return info
+
+
+def attn_report(model):
+    """Which attention implementation each config ended up with (text and vision)."""
+    out = {}
+    seen = set()
+    for name, mod in model.named_modules():
+        cfg = getattr(mod, "config", None)
+        if cfg is None or id(cfg) in seen:
+            continue
+        seen.add(id(cfg))
+        out[type(cfg).__name__] = getattr(cfg, "_attn_implementation", None)
+    return out
+
+
+def write_stats(OUT, stats):
+    json.dump(stats, open(os.path.join(OUT, "mix_stats.json"), "w"), indent=2, default=str)
+
+
+def rescale_row_images(row, max_tokens):
+    """Re-fit an already-built row to a smaller image budget. Text is unchanged (image pads are expanded by
+    the processor), so only n_tokens and the jpeg bytes change."""
+    from PIL import Image
+    if not row["images"]:
+        return row
+    imgs, itoks = [], []
+    for b, t in zip(row["images"], row["img_tokens"]):
+        if t <= max_tokens:
+            imgs.append(b)
+            itoks.append(t)
+        else:
+            nb, nt = prep_image(Image.open(io.BytesIO(b)), max_tokens)
+            imgs.append(nb)
+            itoks.append(nt)
+    n = row["n_tokens"] - sum(row["img_tokens"]) + sum(itoks)
+    return dict(row, images=imgs, img_tokens=itoks, n_tokens=n)
+
+
+def step_down_rows(rows, max_len, max_tokens):
+    """Smaller budget without rebuilding the mix: shrink images, then skip (never cut) rows that no longer fit."""
+    out, dropped = [], 0
+    for r in rows:
+        r = rescale_row_images(r, max_tokens)
+        if r["n_tokens"] <= max_len - SEQ_MARGIN:
+            out.append(r)
+        else:
+            dropped += 1
+    return out, dropped
+
+
+def longest_rows(rows):
+    """Worst cases for memory: longest row, longest image row, row with the most image tokens."""
+    picks = []
+    if rows:
+        picks.append(max(rows, key=lambda r: r["n_tokens"]))
+    vis = [r for r in rows if r["images"]]
+    if vis:
+        picks.append(max(vis, key=lambda r: r["n_tokens"]))
+        picks.append(max(vis, key=lambda r: (sum(r["img_tokens"]), r["n_tokens"])))
+    return picks
+
+
+def is_oom(e):
+    import torch
+    return isinstance(e, torch.OutOfMemoryError) or "out of memory" in str(e).lower()
 
 
 # ----------------------------------------------------------------------------- main
@@ -1052,18 +1179,40 @@ def main():
     from unsloth import FastVisionModel                          # noqa: E402
     import torch                                                 # noqa: E402
     from transformers import TrainerCallback                     # noqa: E402
+    global MAX_SEQ_LEN, MAX_IMG_TOKENS, LORA_R
 
     log("GPU:", torch.cuda.get_device_name(0), "| free disk WORK %d GB, OUT %d GB" % (
         shutil.disk_usage(WORK).free // 2**30, shutil.disk_usage(OUT).free // 2**30))
-    model, processor = FastVisionModel.from_pretrained(BASE_MODEL, load_in_4bit=True, use_gradient_checkpointing="unsloth")
-    processor.chat_template = TEMPLATE
-    processor.tokenizer.chat_template = TEMPLATE
+    attn_info = configure_attention(torch)
+    stats = {"_config": {"max_seq_len": MAX_SEQ_LEN, "max_img_tokens": MAX_IMG_TOKENS, "lora_r": LORA_R,
+                         "batch": BATCH, "grad_acc": GRAD_ACC, "train_hours": TRAIN_HOURS, "step_down": False,
+                         "env": {k: os.environ.get(k) for k in ("PYTORCH_CUDA_ALLOC_CONF", "UNSLOTH_GC_KEEP_LAYERS",
+                                                                "UNSLOTH_COMPILE_DISABLE", "UNSLOTH_BLOCK_COMPILE")},
+                         "attention": attn_info}}
+    write_stats(OUT, stats)   # visible even if the run dies early
+
+    def load_model(r):
+        m, proc = FastVisionModel.from_pretrained(BASE_MODEL, load_in_4bit=True, use_gradient_checkpointing="unsloth",
+                                                  attn_implementation="sdpa")
+        proc.chat_template = TEMPLATE
+        proc.tokenizer.chat_template = TEMPLATE
+        set_processor_pixels(proc, MAX_IMG_TOKENS)
+        m = FastVisionModel.get_peft_model(
+            m, finetune_vision_layers=False, finetune_language_layers=True,
+            finetune_attention_modules=True, finetune_mlp_modules=True,
+            r=r, lora_alpha=r, lora_dropout=0, bias="none", random_state=SEED, use_rslora=False,
+            use_gradient_checkpointing="unsloth")
+        FastVisionModel.for_training(m)
+        rep = attn_report(m)
+        log("attention implementations:", rep, "| sdpa settings:", attn_info)
+        if any(v == "eager" for v in rep.values()):
+            log("!! some configs are on eager attention: %s" % rep)
+        return m, proc, rep
+
+    model, processor, rep = load_model(LORA_R)
+    stats["_config"]["attn_implementation"] = rep
+    write_stats(OUT, stats)
     tok = processor.tokenizer
-    model = FastVisionModel.get_peft_model(
-        model, finetune_vision_layers=False, finetune_language_layers=True,
-        finetune_attention_modules=True, finetune_mlp_modules=True,
-        r=LORA_R, lora_alpha=LORA_R, lora_dropout=0, bias="none", random_state=SEED, use_rslora=False)
-    FastVisionModel.for_training(model)
     collator = Collator(processor, keep_keys=forward_keys(model))
     log("collator keeps:", "all processor outputs" if collator.keep is None else sorted(collator.keep)[:20])
 
@@ -1075,19 +1224,88 @@ def main():
                 "images": [img], "img_tokens": [nt]}]
         pdata = []
         for ex in pre * 2:
-            f = fit(tok, ex, MAX_SEQ_LEN)
+            f = fit(tok, ex, MAX_SEQ_LEN - SEQ_MARGIN)
             pdata.append({"text": f[0], "images": f[2], "img_tokens": f[3]})
         b = collator([pdata[1]])
         log("preflight batch keys %s, image tokens %d (expected %d)" % (
-            list(b.keys()), int((b["input_ids"] == tok.convert_tokens_to_ids("<|image_pad|>")).sum()), nt))
+            list(b.keys()), int((b["input_ids"] == tok.convert_tokens_to_ids("<​|image_pad|>")).sum()), nt))
         t = make_trainer(model, processor, pdata, collator, os.path.join(WORK, "preflight"), 2, 0.0, 1000)
         t.train()
         del t
         torch.cuda.empty_cache()
         log("preflight OK (%.0fs since start)" % (time.time() - t_start))
 
-    rows, stats = build_mix(tok)
-    json.dump(stats, open(os.path.join(OUT, "mix_stats.json"), "w"), indent=2)
+    rows, mix = build_mix(tok)
+    stats.update(mix)
+    write_stats(OUT, stats)
+
+    # ---- memory pre-flight: 3 optimizer steps (lr=0, grad-acc 1) on the worst-case rows; one automatic step-down
+    def mem_check(tag):
+        picks = longest_rows(rows)
+        pdata = [{"text": r["text"], "images": r["images"], "img_tokens": r["img_tokens"]} for r in picks]
+        info = {"tag": tag, "max_seq_len": MAX_SEQ_LEN, "max_img_tokens": MAX_IMG_TOKENS, "lora_r": LORA_R,
+                "rows": [{"source": r["source"], "counted_tokens": r["n_tokens"], "img_tokens": sum(r["img_tokens"])}
+                         for r in picks]}
+        for d, r in zip(info["rows"], pdata):
+            try:
+                d["processor_tokens"] = int(collator([r])["input_ids"].shape[1])
+            except Exception as e:
+                d["processor_tokens"] = "error: %s" % str(e)[:120]
+        gc_collect = __import__("gc").collect
+        gc_collect()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        t0 = time.time()
+        t = None
+        try:
+            t = make_trainer(model, processor, pdata, collator, os.path.join(WORK, "memcheck"), 3, 0.0, 1000, grad_acc=1)
+            t.train()
+            info["ok"] = True
+        except Exception as e:
+            if not is_oom(e):
+                raise
+            info["ok"] = False
+            info["error"] = str(e)[:400]
+        finally:
+            info["peak_alloc_gb"] = round(torch.cuda.max_memory_allocated() / 2**30, 2)
+            info["peak_reserved_gb"] = round(torch.cuda.max_memory_reserved() / 2**30, 2)
+            info["total_gb"] = round(torch.cuda.get_device_properties(0).total_memory / 2**30, 2)
+            info["secs"] = round(time.time() - t0)
+            del t
+            gc_collect()
+            torch.cuda.empty_cache()
+            shutil.rmtree(os.path.join(WORK, "memcheck"), ignore_errors=True)
+        log("memory pre-flight %s: %s" % (tag, json.dumps(info)))
+        stats.setdefault("_preflight", []).append(info)
+        write_stats(OUT, stats)
+        return info["ok"]
+
+    if MEM_PREFLIGHT and not mem_check("initial"):
+        log("!! OOM on the longest rows -> stepping down to seq %d, %d image tokens, LoRA r=%d" % (
+            FALLBACK_SEQ_LEN, FALLBACK_IMG_TOKENS, FALLBACK_LORA_R))
+        MAX_SEQ_LEN, MAX_IMG_TOKENS, LORA_R = (min(MAX_SEQ_LEN, FALLBACK_SEQ_LEN), min(MAX_IMG_TOKENS, FALLBACK_IMG_TOKENS),
+                                               min(LORA_R, FALLBACK_LORA_R))
+        n_before = len(rows)
+        rows, dropped = step_down_rows(rows, MAX_SEQ_LEN, MAX_IMG_TOKENS)
+        stats["_config"].update({"step_down": True, "max_seq_len": MAX_SEQ_LEN, "max_img_tokens": MAX_IMG_TOKENS,
+                                 "lora_r": LORA_R, "step_down_rows_dropped": dropped, "rows_before": n_before})
+        stats["_total"].update({"rows": len(rows), "vision_rows": sum(1 for r in rows if r["images"]),
+                                "tokens": sum(r["n_tokens"] for r in rows), "max_seq_len": MAX_SEQ_LEN,
+                                "max_img_tokens": MAX_IMG_TOKENS})
+        write_stats(OUT, stats)
+        log("step-down: %d rows kept, %d skipped (too long for seq %d)" % (len(rows), dropped, MAX_SEQ_LEN))
+        del model, collator
+        __import__("gc").collect()
+        torch.cuda.empty_cache()
+        model, processor, rep = load_model(LORA_R)
+        tok = processor.tokenizer
+        collator = Collator(processor, keep_keys=forward_keys(model))
+        if not mem_check("step-down"):
+            write_stats(OUT, stats)
+            raise SystemExit("memory pre-flight still OOMs after step-down; see mix_stats.json _preflight")
+    stats["_config"]["chosen"] = {"max_seq_len": MAX_SEQ_LEN, "max_img_tokens": MAX_IMG_TOKENS, "lora_r": LORA_R}
+    write_stats(OUT, stats)
+
     total_tokens = sum(r["n_tokens"] for r in rows)
     per_step = BATCH * GRAD_ACC
     steps_epoch = max(1, len(rows) // per_step)
@@ -1109,6 +1327,15 @@ def main():
 
         def on_step_end(self, args, state, control, **kw):
             gs = state.global_step
+            if gs in (1, 10) or gs % 100 == 0:
+                peak = round(torch.cuda.max_memory_allocated() / 2**30, 2)
+                stats["_train_progress"] = {"step": gs, "peak_alloc_gb": peak,
+                                            "hours_since_start": round((time.time() - t_start) / 3600, 2)}
+                log("step %d peak memory %.2f GB" % (gs, peak))
+                try:
+                    write_stats(OUT, stats)
+                except Exception:
+                    pass
             if gs == 30 and state_box["t0"] and not state_box["resized"]:
                 per = (time.time() - state_box["t0"]) / 20.0 * 1.03
                 left = TRAIN_HOURS * 3600 - (time.time() - t_start)
@@ -1133,11 +1360,24 @@ def main():
     ckpt_dir = os.path.join(OUT, "ckpt")
     trainer = make_trainer(model, processor, data, collator, ckpt_dir, max_steps, LR, SAVE_STEPS, [Budget()])
     t_train0 = time.time()
-    trainer.train()
+    torch.cuda.reset_peak_memory_stats()
+    try:
+        trainer.train()
+    except Exception as e:
+        # An unexpected OOM late in training should not throw away hours of work: keep what was learned.
+        if not is_oom(e) or trainer.state.global_step < 100:
+            stats["_train_error"] = str(e)[:600]
+            write_stats(OUT, stats)
+            raise
+        stats["_train_error"] = "OOM at step %d, exporting what was trained: %s" % (trainer.state.global_step, str(e)[:400])
+        log("!! " + stats["_train_error"])
+        __import__("gc").collect()
+        torch.cuda.empty_cache()
     log("training done in %.2fh, step %d" % ((time.time() - t_train0) / 3600, trainer.state.global_step))
     stats["_train"] = {"steps": trainer.state.global_step, "planned_steps": state_box["max"], "steps_per_epoch": steps_epoch,
                        "rows_seen": trainer.state.global_step * per_step, "hours": round((time.time() - t_train0) / 3600, 2),
-                       "log_tail": trainer.state.log_history[-5:]}
+                       "log_tail": trainer.state.log_history[-5:],
+                       "peak_alloc_gb": round(torch.cuda.max_memory_allocated() / 2**30, 2)}
     json.dump(stats, open(os.path.join(OUT, "mix_stats.json"), "w"), indent=2, default=str)
 
     lora_dir = os.path.join(OUT, "lora")

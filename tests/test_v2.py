@@ -117,6 +117,29 @@ class SyntheticData(unittest.TestCase):
             self.assertGreaterEqual(w * h, 65536)
             self.assertEqual(n, (w // 32) * (h // 32))
 
+    def test_memory_defaults(self):
+        self.assertLessEqual(T.MAX_SEQ_LEN, 2048)
+        self.assertLessEqual(T.MAX_IMG_TOKENS, 256)
+        self.assertEqual(os.environ.get("PYTORCH_CUDA_ALLOC_CONF"), "expandable_segments:True")
+
+    def test_step_down_rows(self):
+        from PIL import Image
+        import io
+        big, n = T.prep_image(Image.new("RGB", (1600, 1200), "white"))
+        rows = [{"text": "a", "images": [big], "img_tokens": [n], "n_tokens": 300 + n, "source": "v"},
+                {"text": "b", "images": [], "img_tokens": [], "n_tokens": 1500, "source": "t"},
+                {"text": "c", "images": [], "img_tokens": [], "n_tokens": 1000, "source": "t"}]
+        self.assertEqual([r["text"] for r in T.longest_rows(rows)], ["b", "a", "a"])
+        out, dropped = T.step_down_rows(rows, 1536, 192)
+        self.assertEqual(dropped, 0)
+        a = out[0]
+        self.assertLessEqual(a["img_tokens"][0], 192)
+        w, h = Image.open(io.BytesIO(a["images"][0])).size
+        self.assertEqual(a["img_tokens"][0], (w // 32) * (h // 32))
+        self.assertEqual(a["n_tokens"], 300 + a["img_tokens"][0])
+        out, dropped = T.step_down_rows(rows, 1200, 192)   # the 1500-token row is skipped, not cut
+        self.assertEqual((dropped, [r["text"] for r in out]), (1, ["a", "c"]))
+
 
 if __name__ == "__main__":
     unittest.main()
