@@ -85,6 +85,7 @@ GGUF_QUANT = env("GGUF_QUANT", "Q4_K_M")
 OUT_NAME = env("OUT_NAME", "crystal-v2")
 PROCESSOR_PATH = env("PROCESSOR_PATH", "")
 PREFLIGHT = env("PREFLIGHT", True)
+UNSLOTH_PIN = env("UNSLOTH_PIN", "unsloth==2026.12.17")   # the version these memory settings were checked against
 MEM_PREFLIGHT = env("MEM_PREFLIGHT", True)       # 3 steps on the longest rows after the mix is built
 # One automatic step-down if the memory pre-flight OOMs.
 FALLBACK_SEQ_LEN = env("FALLBACK_SEQ_LEN", 1536)
@@ -1005,20 +1006,30 @@ def make_trainer(model, processor, data, collator, out_dir, max_steps, lr, save_
 
 # ----------------------------------------------------------------------------- memory helpers
 def set_processor_pixels(processor, max_tokens):
-    """Processor-side cap matching prep_image: <= max_tokens visual tokens (32x32 px each), >= 64 tokens."""
+    """Processor-side cap matching prep_image: <= max_tokens visual tokens (32x32 px each), >= 64 tokens.
+    prep_image already sizes every image, so this is only a guard; it never fails the run."""
     ip = getattr(processor, "image_processor", None)
     if ip is None:
-        return
+        return None
     lo, hi = 65536, int(max_tokens) * 1024
     try:
-        size = dict(getattr(ip, "size", None) or {})
-        size.update({"shortest_edge": lo, "longest_edge": hi})
-        ip.size = size
+        cur = getattr(ip, "size", None)
+        if isinstance(cur, dict) or cur is None:
+            ip.size = dict(cur or {}, shortest_edge=lo, longest_edge=hi)
+        else:  # transformers SizeDict
+            d = {k: getattr(cur, k) for k in ("height", "width", "shortest_edge", "longest_edge") if getattr(cur, k, None)}
+            d.update(shortest_edge=lo, longest_edge=hi)
+            ip.size = type(cur)(**d)
     except Exception as e:
         log("processor size not set: %s" % str(e)[:200])
     for k, v in (("min_pixels", lo), ("max_pixels", hi)):
-        if hasattr(ip, k):
-            setattr(ip, k, v)
+        try:
+            if k in getattr(ip, "__dict__", {}):
+                setattr(ip, k, v)
+        except Exception:
+            pass
+    log("processor image size:", getattr(ip, "size", None))
+    return str(getattr(ip, "size", None))
 
 
 def configure_attention(torch):
@@ -1173,7 +1184,7 @@ def main():
         os.environ["HF_TOKEN"] = hf_token
     log("Crystal v2 | base %s | out %s | HF upload %s" % (BASE_MODEL, OUT, "on" if use_hf else "off"))
 
-    sh(f"{sys.executable} -m pip install -q --upgrade unsloth")
+    sh(f"{sys.executable} -m pip install -q --upgrade {UNSLOTH_PIN}")
     sh(f"{sys.executable} -m pip install -q ijson", check=False)
 
     from unsloth import FastVisionModel                          # noqa: E402
